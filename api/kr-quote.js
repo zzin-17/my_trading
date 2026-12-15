@@ -11,7 +11,9 @@ export default async function handler(req, res) {
     !enforceRateLimit(req, res, {
       bucket: 'kr-quote',
       windowMs: 60 * 1000,
-      max: 200,
+      // 보유·할일·관심 한 번이 100건 안팎이다. 장중 자동 갱신과 수동 갱신이
+      // 1분 안에 겹치면 200으로는 뒤 요청이 429가 되어 팝업에 실패로 남는다.
+      max: 450,
     })
   ) {
     return;

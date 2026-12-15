@@ -115,6 +115,7 @@ import {
   normalizeKrSellCommissionRate,
 } from './lib/krTradingAssumptions';
 import { humanizeCloudError } from './lib/cloudMessages';
+import { formatKrQuoteRefreshAlert } from './lib/krQuoteRefreshAlert';
 
 const APP_PIN_HASH_KEY = 'traderos-app-pin-hash-v1';
 const APP_AUTO_LOCK_MS = 5 * 60 * 1000;
@@ -2380,47 +2381,78 @@ export default function App() {
     }
     setKrQuoteRefreshing(true);
     let ok = 0;
-    let fail = 0;
+    const failed = new Map<string, string>();
     const nextQuotes: Record<string, number> = {};
     const nextAt: Record<string, string> = {};
     const nextOpen: Record<string, number> = {};
     const nextPrevClose: Record<string, number> = {};
     const nextPriceStatus: Record<string, KrPriceStatus> = {};
-    const chunk = 5;
-    for (let i = 0; i < tickers.length; i += chunk) {
-      const part = tickers.slice(i, i + chunk);
-      await Promise.all(
-        part.map(async (t) => {
-          try {
-            const r = await fetchKrNaverDelayedQuote(t, {
-              preferExtendedQuote: krPreferExtendedQuote,
-            });
-            nextQuotes[t] = roundMoney(r.price, 'KRW');
-            nextAt[t] = r.fetchedAt;
-            if (r.priceStatus) {
-              nextPriceStatus[t] = r.priceStatus;
+    const nameByTicker = new Map<string, string>();
+    const rememberName = (ticker: string, name?: string) => {
+      const code = normalizeKrTicker(ticker);
+      const label = name?.trim();
+      if (!code || !label || nameByTicker.has(code)) return;
+      nameByTicker.set(code, label);
+    };
+    positions.forEach((position) => rememberName(position.ticker, position.name));
+    todos.forEach((todo) => rememberName(todo.ticker, todo.name));
+    watchItems.forEach((item) => rememberName(item.ticker, item.name));
+
+    const pullMany = async (list: string[]) => {
+      const chunk = 5;
+      for (let i = 0; i < list.length; i += chunk) {
+        const part = list.slice(i, i + chunk);
+        await Promise.all(
+          part.map(async (t) => {
+            try {
+              const r = await fetchKrNaverDelayedQuote(t, {
+                preferExtendedQuote: krPreferExtendedQuote,
+              });
+              nextQuotes[t] = roundMoney(r.price, 'KRW');
+              nextAt[t] = r.fetchedAt;
+              if (r.priceStatus) {
+                nextPriceStatus[t] = r.priceStatus;
+              }
+              if (
+                r.openPrice !== undefined &&
+                Number.isFinite(r.openPrice) &&
+                r.openPrice > 0
+              ) {
+                nextOpen[t] = roundMoney(r.openPrice, 'KRW');
+              }
+              if (
+                r.prevClose !== undefined &&
+                Number.isFinite(r.prevClose) &&
+                r.prevClose > 0
+              ) {
+                nextPrevClose[t] = roundMoney(r.prevClose, 'KRW');
+              }
+              failed.delete(t);
+              ok += 1;
+            } catch (error) {
+              failed.set(
+                t,
+                error instanceof Error && error.message
+                  ? error.message
+                  : '시세 조회 실패',
+              );
             }
-            if (
-              r.openPrice !== undefined &&
-              Number.isFinite(r.openPrice) &&
-              r.openPrice > 0
-            ) {
-              nextOpen[t] = roundMoney(r.openPrice, 'KRW');
-            }
-            if (
-              r.prevClose !== undefined &&
-              Number.isFinite(r.prevClose) &&
-              r.prevClose > 0
-            ) {
-              nextPrevClose[t] = roundMoney(r.prevClose, 'KRW');
-            }
-            ok += 1;
-          } catch {
-            fail += 1;
-          }
-        }),
+          }),
+        );
+      }
+    };
+
+    await pullMany(tickers);
+    if (failed.size > 0) {
+      const retryTickers = [...failed.keys()].filter(
+        (ticker) => !failed.get(ticker)?.includes('6자리'),
       );
+      if (retryTickers.length > 0) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        await pullMany(retryTickers);
+      }
     }
+    const fail = failed.size;
     setQuotes((prev) => ({ ...prev, ...nextQuotes }));
     if (Object.keys(nextOpen).length > 0) {
       setKrDayOpenByTicker((prev) => ({ ...prev, ...nextOpen }));
@@ -2441,15 +2473,18 @@ export default function App() {
     }
     setKrQuoteRefreshing(false);
     if (fail > 0 && !silent) {
-      const allFailed = ok === 0;
-      window.alert(
-        allFailed
-          ? `시세를 가져오지 못했습니다(${fail}건). 네트워크·배포 환경의 시세 프록시(/api/kr-quote)를 확인해 주세요.`
-          : `시세 갱신: 성공 ${ok}건, 실패 ${fail}건`,
+      const text = formatKrQuoteRefreshAlert(
+        ok,
+        [...failed.entries()].map(([ticker, message]) => ({
+          ticker,
+          name: nameByTicker.get(ticker),
+          message,
+        })),
       );
+      window.setTimeout(() => window.alert(text), 0);
     }
     return ok > 0;
-  }, [krPreferExtendedQuote, krQuoteTargetTickers]);
+  }, [krPreferExtendedQuote, krQuoteTargetTickers, positions, todos, watchItems]);
 
   useEffect(() => {
     if (marketTab !== 'KR') return;
